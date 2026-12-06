@@ -85,7 +85,7 @@ services:
       - "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web"
       - "--experimental.plugins.traefik-oidc-auth.modulename=github.com/sevenso\
         lutions/traefik-oidc-auth"
-      - "--experimental.plugins.traefik-oidc-auth.version=v0.21.0"
+      - "--experimental.plugins.traefik-oidc-auth.version=v0.24.0"
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.traefik.rule=Host(`traefik.${SERVERNAME}`)"
@@ -111,7 +111,7 @@ services:
   pocketid:
     container_name: pocketid
     mem_limit: 256m
-    image: ghcr.io/pocket-id/pocket-id:latest
+    image: ghcr.io/pocket-id/pocket-id:v2
     ports:
       - "1411"
     networks:
@@ -268,8 +268,16 @@ services:
       TP_THEME: overseerr
     volumes:
       - ${CONFIG}/radarr:/config
-      - ${ROOT}/movies:/movies
-      - ${ROOT}/downloads:/downloads
+      - type: bind
+        source: ${ROOT}/movies
+        target: /movies
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/downloads
+        target: /downloads
+        bind:
+          propagation: rslave
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.radarr.rule=Host(`radarr.${SERVERNAME}`)"
@@ -307,8 +315,16 @@ services:
         ipv4_address: 192.168.89.105
     volumes:
       - ${CONFIG}/sonarr:/config
-      - ${ROOT}/tv:/tv
-      - ${ROOT}/downloads:/downloads
+      - type: bind
+        source: ${ROOT}/tv
+        target: /tv
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/downloads
+        target: /downloads
+        bind:
+          propagation: rslave
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.sonarr.rule=Host(`sonarr.${SERVERNAME}`)"
@@ -346,8 +362,16 @@ services:
       TP_THEME: overseerr
     volumes:
       - ${CONFIG}/bazarr:/config
-      - ${ROOT}/movies:/movies
-      - ${ROOT}/tv:/tv
+      - type: bind
+        source: ${ROOT}/movies
+        target: /movies
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/tv
+        target: /tv
+        bind:
+          propagation: rslave
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.bazarr.rule=Host(`bazarr.${SERVERNAME}`)"
@@ -371,7 +395,9 @@ services:
   ############################
   flaresolverr:
     container_name: flaresolverr
+    # Headless Chromium proxy: 512m cap caused memcg OOM kills (chromium RSS ~150 MB + page cache/shm)
     mem_limit: 1536m
+    # Docker default /dev/shm is 64 MB, too small for Chromium
     shm_size: 512m
     image: ghcr.io/flaresolverr/flaresolverr:latest
     <<: *common-keys-media
@@ -418,9 +444,21 @@ services:
     volumes:
       - ${CONFIG}/decluttarr:/app/config:rw
       - ${CONFIG}/decluttarr/logs:/app/logs:rw
-      - ${ROOT}/tv:/tv:rw
-      - ${ROOT}/movies:/movies:rw
-      - ${ROOT}/downloads:/downloads:rw
+      - type: bind
+        source: ${ROOT}/tv
+        target: /tv
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/movies
+        target: /movies
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/downloads
+        target: /downloads
+        bind:
+          propagation: rslave
     environment:
       <<: *common-env
       LOG_LEVEL: ${DECLUTTARR_LOG_LEVEL:-INFO}
@@ -530,7 +568,11 @@ services:
       TORRENTING_PORT: 6881
     volumes:
       - ${CONFIG}/qbittorrent:/config
-      - ${ROOT}/downloads:/downloads
+      - type: bind
+        source: ${ROOT}/downloads
+        target: /downloads
+        bind:
+          propagation: rslave
     depends_on:
       gluetun:
         condition: service_healthy
@@ -563,7 +605,11 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - ${ROOT}/downloads:/downloads
+      - type: bind
+        source: ${ROOT}/downloads
+        target: /downloads
+        bind:
+          propagation: rslave
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
       - "traefik.enable=true"
@@ -654,8 +700,25 @@ services:
       - ${CONFIG}/plex/library:/root/Library
       - ${CONFIG}/plex/db:/config
       - ${CONFIG}/plex/transcode:/transcode
-      - ${ROOT}/tv:/data/tvshows
-      - ${ROOT}/movies:/data/movies
+      # Guard marker: create once on the host with `touch ${ROOT}/.mounted`.
+      # create_host_path=false: start fails if share is not mounted (no empty-dir bind).
+      - type: bind
+        source: ${ROOT}/.mounted
+        target: /media/.mounted
+        read_only: true
+        bind:
+          propagation: rslave
+          create_host_path: false
+      - type: bind
+        source: ${ROOT}/tv
+        target: /data/tvshows
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/movies
+        target: /data/movies
+        bind:
+          propagation: rslave
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.plex-server.rule=Host(`plex.${SERVERNAME}`)"
@@ -666,7 +729,8 @@ services:
       - "traefik.http.routers.plex-server.service=plex-server"
       - "traefik.http.services.plex-server.loadbalancer.server.port=32400"
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:32400/identity" ]
+      # Also fails if the NAS marker file is missing (share not mounted)
+      test: [ "CMD-SHELL", "test -f /media/.mounted && curl -f http://localhost:32400/identity" ]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -750,8 +814,16 @@ services:
       - ${CONFIG}/tdarr/server:/app/server
       - ${CONFIG}/tdarr/configs:/app/configs
       - ./logs/tdarr:/app/logs
-      - ${ROOT}/movies:/media/movies
-      - ${ROOT}/tv:/media/tv
+      - type: bind
+        source: ${ROOT}/movies
+        target: /media/movies
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/tv
+        target: /media/tv
+        bind:
+          propagation: rslave
       - ./transcode_cache:/temp
     devices:
       - /dev/dri:/dev/dri
@@ -795,10 +867,26 @@ services:
       <<: *common-env
     volumes:
       - ${CONFIG}/kavita:/kavita/config
-      - ${ROOT}/ebooks/comics:/comics
-      - ${ROOT}/ebooks/bd:/bd
-      - ${ROOT}/ebooks/books:/books
-      - ${ROOT}/ebooks/manga:/manga
+      - type: bind
+        source: ${ROOT}/ebooks/comics
+        target: /comics
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/ebooks/bd
+        target: /bd
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/ebooks/books
+        target: /books
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ROOT}/ebooks/manga
+        target: /manga
+        bind:
+          propagation: rslave
     ports:
       - "5000"
     labels:
@@ -912,7 +1000,11 @@ services:
     hostname: nextcloud.${SERVERNAME}
     volumes:
       - ${CONFIG}/nextcloud:/var/www/html
-      - ${ROOT}:/nas-share
+      - type: bind
+        source: ${ROOT}
+        target: /nas-share
+        bind:
+          propagation: rslave
     networks:
       npm_proxy:
         ipv4_address: 192.168.89.170
@@ -1036,7 +1128,8 @@ services:
   homeassistant:
     container_name: homeassistant
     image: ghcr.io/home-assistant/home-assistant:stable
-    mem_limit: 1g
+    # Was 1g: sat at ~800 MiB (80%), raised for headroom against cgroup OOM kills
+    mem_limit: 1536m
     # host networking is required for mDNS/multicast device discovery
     # (Google Home/Cast, Yeelight LAN protocol, JBL Chromecast)
     # NOTE: cannot use <<: *common-keys-media (incompatible with network_mode: host)
