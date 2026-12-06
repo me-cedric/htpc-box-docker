@@ -24,7 +24,7 @@
 
 #### Infrastructure & Proxy
 - [🌐 Traefik](#-traefik-reverse-proxy)
-- [🔐 Traefik Forward Auth](#-traefik-forward-auth)
+- [🔐 Traefik OIDC Auth](#-traefik-oidc-auth)
 - [🪪 PocketID](#-pocketid)
 
 #### Media Management
@@ -53,8 +53,7 @@
 - [☁️ Nextcloud](#️-nextcloud)
 - [💾 Duplicati (Backups)](#-duplicati-backups)
 - [🐳 Portainer](#-portainer-container-management)
-- [🔄 Watchtower](#-watchtower-auto-updates)
-- [💾 TrueNAS Integration](#-truenas-integration)
+- [💾 TrueNAS UI Proxy](#-truenas-ui-proxy)
 
 ### System Configuration
 - [💾 Storage Setup](#-storage-setup)
@@ -74,6 +73,7 @@
 ### Reference
 - [💻 Useful Commands](#-useful-commands)
 - [🐛 Troubleshooting](#-troubleshooting)
+- [🛠️ Incident notes (OOM, NAS mount)](docs/troubleshooting.md)
 - [🔒 Security](#-security-recommendations)
 - [🤝 Contributing](#-contributing)
 
@@ -93,7 +93,7 @@ This stack provides a **complete automated media server** with:
 - 📚 **Books & Comics**: Kavita reader
 - 🎯 **User Requests**: Seerr for family/friends
 - 📊 **Dashboard**: Homarr for monitoring
-- 🔄 **Auto-Updates**: Watchtower
+- 🔄 **Auto-Updates**: daily `docker compose pull` via cron (see [Automated Tasks](#-automated-tasks-cron))
 - 💾 **Backups**: Duplicati with encryption
 
 ### 🔄 Media Flow
@@ -298,97 +298,97 @@ sudo mkdir -p /mnt/nas-share
 sudo chown ${PUID}:${PGID} /mnt/nas-share
 ```
 
-#### Step 3: Configure `/etc/fstab`
+#### Step 3: Store credentials in a file
 
-Edit `/etc/fstab`:
+```bash
+sudo nano /root/.smbcreds
+# username=YOUR_NAS_USER
+# password=YOUR_NAS_PASSWORD
+sudo chmod 600 /root/.smbcreds
+sudo chown root:root /root/.smbcreds
+```
+
+#### Step 4: Configure `/etc/fstab`
 
 ```bash
 sudo nano /etc/fstab
 ```
 
-Add this line at the end (replace with your NAS details):
+Add this line (replace IP and share):
 
 ```bash
-# NAS Media Storage
-//192.168.1.100/media  /mnt/nas-share  cifs  username=your_nas_user,password=your_nas_password,uid=1000,gid=1000,rw,iocharset=utf8,file_mode=0777,dir_mode=0777,_netdev,noauto,vers=3.1.1,cache=strict,actimeo=86400,x-systemd.automount  0  0
+//192.168.1.100/media /mnt/nas-share cifs credentials=/root/.smbcreds,uid=1000,gid=1000,rw,iocharset=utf8,file_mode=0775,dir_mode=0775,vers=3.1.1,cache=strict,actimeo=86400,_netdev,nofail,x-systemd.automount,x-systemd.requires=network-online.target,x-systemd.mount-timeout=30,x-systemd.idle-timeout=0 0 0
 ```
 
-**Parameter Breakdown**:
+| Option | Purpose |
+|---|---|
+| `credentials=` | Username and password live in a root-only file, not in fstab |
+| `uid/gid` | Mount as your user (`PUID`/`PGID`) |
+| `_netdev` | Network filesystem: mount after the network is up |
+| `nofail` | A missing NAS does not hang the boot |
+| `x-systemd.automount` | Mount on first access, retry if the NAS is late |
+| `x-systemd.requires=network-online.target` | Order the mount after the network is really online |
+| `x-systemd.mount-timeout=30` | Give up a mount attempt after 30 s |
+| `x-systemd.idle-timeout=0` | Never unmount on idle |
+| `vers=3.1.1`, `cache=strict`, `actimeo=86400` | SMB version and cache tuning |
 
-| Parameter | Purpose |
-|-----------|---------|
-| `//192.168.1.100/media` | NAS IP and share name |
-| `/mnt/nas-share` | Local mount point |
-| `cifs` | SMB/CIFS protocol |
-| `username=...` | NAS login username |
-| `password=...` | NAS login password |
-| `uid=1000,gid=1000` | Mount as your user (from `.env` PUID/PGID) |
-| `rw` | Read-write access |
-| `iocharset=utf8` | UTF-8 support (for international characters) |
-| `file_mode=0777,dir_mode=0777` | Full permissions for all files/dirs |
-| `_netdev` | Wait for network before mounting |
-| `noauto` | Don't mount at boot (use with automount) |
-| `vers=3.1.1` | SMB protocol version (3.1.1 is modern and secure) |
-| `cache=strict` | Strict caching (safer for multiple clients) |
-| `actimeo=86400` | Cache directory listings for 24h (performance) |
-| `x-systemd.automount` | Auto-mount when accessed (not at boot) |
+Do **not** use `noauto`: it makes systemd skip the mount at boot.
 
-#### Step 4: Test Mount
+#### Step 5: Make Docker wait for the mount
 
 ```bash
-# Test mount manually
-sudo mount -a
-
-# Verify it worked
-df -h | grep nas-share
-
-# Check access
-ls -la /mnt/nas-share
-
-# Test write access
-touch /mnt/nas-share/test.txt
-rm /mnt/nas-share/test.txt
+sudo systemctl edit docker
 ```
 
-#### Step 5: Update `.env`
+Paste:
 
-Point your storage paths to the NAS mount:
+```ini
+[Unit]
+RequiresMountsFor=/mnt/nas-share
+After=network-online.target
+Wants=network-online.target
+```
 
 ```bash
-# In .env
+sudo systemctl daemon-reload
+sudo reboot
+```
+
+#### Step 6: Create the guard marker
+
+After the first good mount, run once:
+
+```bash
+touch /mnt/nas-share/.mounted
+```
+
+`docker-compose.yml` bind-mounts this file into `plex-server`. If the share is not mounted, Plex fails to start instead of running on an empty folder. The Plex healthcheck also checks it.
+
+#### Step 7: Verify
+
+```bash
+findmnt /mnt/nas-share
+ls /mnt/nas-share
+docker ps
+docker logs plex-server --tail 50
+```
+
+After a full VM reboot, the share must be mounted before any container shows `Up`.
+
+#### Step 8: Point the stack at the mount
+
+Set these in your env file:
+
+```bash
 ROOT=/mnt/nas-share
 CONFIG=/config  # Keep configs on local storage (faster, for backups)
 ```
 
-### 🔐 Security Note: Credentials in fstab
-
-**⚠️ Problem**: Storing passwords in plain text in `/etc/fstab` is a security risk.
-
-**✅ Better Solution**: Use a credentials file
-
-1. **Create credentials file**:
-   ```bash
-   sudo nano /root/.nas-credentials
-   ```
-
-2. **Add credentials**:
-   ```bash
-   username=your_nas_user
-   password=your_nas_password
-   ```
-
-3. **Secure the file**:
-   ```bash
-   sudo chmod 600 /root/.nas-credentials
-   sudo chown root:root /root/.nas-credentials
-   ```
-
-4. **Update fstab entry**:
-   ```bash
-   //192.168.1.100/media  /mnt/nas-share  cifs  credentials=/root/.nas-credentials,uid=1000,gid=1000,rw,iocharset=utf8,file_mode=0777,dir_mode=0777,_netdev,noauto,vers=3.1.1,cache=strict,actimeo=86400,x-systemd.automount  0  0
-   ```
+All `${ROOT}` bind mounts use `propagation: rslave`, so a host remount reaches running containers. Details and the known remaining risk: [docs/troubleshooting.md](docs/troubleshooting.md#2-nas-share-not-mounted-when-containers-start-plex-transcode-error).
 
 ### 🧪 Troubleshooting NAS Mounts
+
+**Containers see an empty folder after a reboot**: see [docs/troubleshooting.md](docs/troubleshooting.md#2-nas-share-not-mounted-when-containers-start-plex-transcode-error).
 
 **Mount fails**:
 ```bash
@@ -558,17 +558,10 @@ MAILTO=your-email@example.com
 
 If you prefer manual updates (more control):
 
-**Option 1: Disable in crontab**:
+**Disable in crontab**:
 ```bash
 # Comment out the line in /etc/crontab
 # 0 6 * * * root bash -c 'cd /home/htpc/htpc-box-docker ...'
-```
-
-**Option 2: Disable Watchtower**:
-```bash
-# In docker-compose.yml, comment out or remove:
-# watchtower:
-#   ...
 ```
 
 Then update manually:
@@ -658,7 +651,7 @@ graph TD
 | Service | Purpose | Port | URL |
 |---------|---------|------|-----|
 | 🌐 Traefik | Reverse Proxy | 80, 443 | `traefik.${SERVERNAME}` |
-| 🔐 Forward Auth | SSO Authentication | - | `auth.${SERVERNAME}` |
+| 🔐 PocketID + OIDC plugin | SSO Authentication | - | `auth.${SERVERNAME}` |
 | 📊 Homarr | Dashboard | - | `homarr.${SERVERNAME}` |
 | 🎬 Seerr | Media Requests | - | `seerr.${SERVERNAME}` |
 | 🎥 Radarr | Movie Management | - | `radarr.${SERVERNAME}` |
@@ -675,6 +668,9 @@ graph TD
 | ☁️ Nextcloud | File Sync | - | `nextcloud.${SERVERNAME}` |
 | 💾 Duplicati | Backups | - | `duplicati.${SERVERNAME}` |
 | 🐳 Portainer | Container Manager | - | `portainer.${SERVERNAME}` |
+| 🧹 Decluttarr | Stalled/failed download cleanup | - | Background |
+| 🏠 Home Assistant | Home automation (host network) | 8124 | `homeassistant.${SERVERNAME}` |
+| ⏱️ Ofelia (`scheduler`) | Cron for Plex/Trakt sync | - | Background |
 
 ---
 
@@ -692,7 +688,7 @@ Traefik automatically routes traffic to services and handles HTTPS certificates 
 
 ### ⚙️ Configuration
 - Certificates: Stored in `./letsencrypt/acme.json`
-- Dashboard: Protected by forward-auth
+- Dashboard: Protected by the OIDC plugin (`oidc-auth-admin@file`)
 - Automatic service discovery via Docker labels
 
 ### 🔧 Key Features
@@ -704,38 +700,30 @@ Traefik automatically routes traffic to services and handles HTTPS certificates 
 
 ---
 
-## 🔐 Traefik Forward Auth
+## 🔐 Traefik OIDC Auth
 
-**Container**: `traefik-forward-auth`  
-**Purpose**: Centralized SSO authentication
+**Component**: `traefik-oidc-auth` plugin (loaded by `traefik`, pinned in `docker-compose.yml`)
+**Config**: [`traefik-dynamic/oidc-auth.yml`](traefik-dynamic/oidc-auth.yml)
+**Purpose**: Centralized SSO. PocketID is the IdP; there is no separate forward-auth container.
 
 ### 📖 About
-Provides OAuth2 authentication for all Traefik-protected services.
+Two middlewares, defined in the dynamic file and selected per router by label:
+
+| Middleware | Access |
+|---|---|
+| `oidc-auth-admin@file` | Group `credentials-admin` only |
+| `oidc-auth-user@file` | Groups `credentials-admin`, `requester` or `user` |
 
 ### 🔧 Setup Steps
 
-1. **Choose OAuth Provider** (Google, GitHub, etc.)
+1. In PocketID, create an OIDC client. Set the callback URL as shown in the [plugin docs](https://traefik-oidc-auth.sevensolutions.cc/).
+2. Put these in your env file: `OIDC_SECRET` (random 32+ chars), `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`.
+3. Create the groups `credentials-admin`, `requester`, `user` in PocketID and assign users.
+4. Restart Traefik: `docker compose up -d traefik`.
 
-2. **Create OAuth App**:
-   - **Google**: [Console](https://console.cloud.google.com/)
-   - **GitHub**: Settings → Developer → OAuth Apps
-   
-3. **Set Callback URL**: `https://auth.${SERVERNAME}/_oauth`
-
-4. **Configure Environment** (in docker-compose.yml):
-```yaml
-environment:
-  - PROVIDERS_GOOGLE_CLIENT_ID=your_client_id
-  - PROVIDERS_GOOGLE_CLIENT_SECRET=your_secret
-  - SECRET=generate_random_secret_here
-  - AUTH_HOST=auth.${SERVERNAME}
-  - COOKIE_DOMAIN=${SERVERNAME}
-```
-
-5. **Restart Service**:
-```bash
-docker compose up -d traefik-forward-auth
-```
+### ⬆️ Updating the plugin
+The version is pinned in the Traefik `command:` (`--experimental.plugins.traefik-oidc-auth.version=...`).
+Read the plugin release notes before you bump it: breaking options changed in `v0.21.0` (`UnauthorizedBehavior` split into `UnauthenticatedBehavior` / `UnauthorizedBehavior`).
 
 ---
 
@@ -1503,29 +1491,11 @@ Visual Docker management interface for monitoring and controlling containers.
 
 ---
 
-## 🔄 Watchtower (Auto-Updates)
+## 💾 TrueNAS UI Proxy
 
-**Container**: `watchtower`
+**Container**: `truenas` (nginx)
 
-### 📖 About
-Automatically updates Docker containers when new images are available.
-
-### ⚙️ Configuration
-Only updates containers with label:
-```yaml
-labels:
-  - com.centurylinklabs.watchtower.enable=true
-```
-
-Default schedule: Daily at 4 AM
-
----
-
-## 💾 TrueNAS Integration
-
-**Container**: `truenas`
-
-Custom container for TrueNAS API integration (if you use TrueNAS for storage).
+Reverse proxy for the TrueNAS web UI. Copy `nginx.conf.example` to `nginx.conf` and edit it.
 
 ---
 
@@ -1666,13 +1636,13 @@ Protect services with different auth levels:
 
 ```yaml
 # Admin only
-- "traefik.http.routers.SERVICE.middlewares=auth-admin"
+- "traefik.http.routers.SERVICE.middlewares=oidc-auth-admin@file"
 
 # Any authenticated user
-- "traefik.http.routers.SERVICE.middlewares=auth-user"
+- "traefik.http.routers.SERVICE.middlewares=oidc-auth-user@file"
 
 # No auth (service handles it)
-- "traefik.http.routers.SERVICE.middlewares=sanitize-headers"
+- "traefik.http.routers.SERVICE.middlewares=security-headers@file"
 ```
 
 ---
@@ -2255,7 +2225,7 @@ ls -la ${ROOT}/movies | head
    docker compose pull
    docker compose up -d
    
-   # Or enable Watchtower (automatic)
+   # Or let the daily cron job do it (see Automated Tasks)
    ```
 
 5. **🔥 Firewall Configuration**:
